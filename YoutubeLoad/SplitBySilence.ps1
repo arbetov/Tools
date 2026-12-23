@@ -1,6 +1,8 @@
 ﻿# Делит mp3-файлы на части по тишине. Запускается из YoutubeLoad.silence.bat,
 # который передаёт настройки через переменные окружения.
 # Части сохраняются в папку с именем исходного файла, сам файл не изменяется.
+# Если задана PROBE_FILE (FindPauses.bat), ничего не режет, а показывает,
+# сколько частей получится при разных настройках.
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
@@ -17,6 +19,16 @@ function Read-Number([string]$Name) {
 }
 
 function Format-Number([double]$Value) { return $Value.ToString('0.###', $inv) }
+
+function Get-Duration([string]$Path) {
+    $text = & ffprobe -v error -show_entries format=duration -of csv=p=0 $Path
+    $duration = 0.0
+    if ($LASTEXITCODE -ne 0 -or
+        -not [double]::TryParse("$text".Trim(), [Globalization.NumberStyles]::Float, $inv, [ref]$duration)) {
+        throw 'ffprobe не смог определить длительность'
+    }
+    return $duration
+}
 
 # Возвращает паузы (Start, End) в секундах
 function Get-Silence([string]$Path, [double]$Duration) {
@@ -74,12 +86,7 @@ function Split-File([string]$Path) {
         return
     }
 
-    $text = & ffprobe -v error -show_entries format=duration -of csv=p=0 $file.FullName
-    $duration = 0.0
-    if ($LASTEXITCODE -ne 0 -or
-        -not [double]::TryParse("$text".Trim(), [Globalization.NumberStyles]::Float, $inv, [ref]$duration)) {
-        throw 'ffprobe не смог определить длительность'
-    }
+    $duration = Get-Duration $file.FullName
 
     $parts = Get-Parts @(Get-Silence $file.FullName $duration) $duration
     if ($parts.Count -lt 2) {
@@ -106,12 +113,34 @@ function Split-File([string]$Path) {
 }
 
 try {
-    $silenceDb = Read-Number 'SILENCE_DB'
-    $silenceSec = Read-Number 'SILENCE_SEC'
     $minPartSec = Read-Number 'MIN_PART_SEC'
     foreach ($tool in 'ffmpeg', 'ffprobe') {
         if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Не найдена программа $tool" }
     }
+    if ($env:PROBE_FILE) {
+        $file = Get-Item -LiteralPath $env:PROBE_FILE
+        $duration = Get-Duration $file.FullName
+        $lengths = 0.3, 0.5, 1.0, 2.0
+        Write-Host "[INFO] $($file.Name)"
+        Write-Host "       Число частей (минимум $(Format-Number $minPartSec) с каждая):"
+        Write-Host ''
+        Write-Host ('SILENCE_DB \ SILENCE_SEC' + -join ($lengths | ForEach-Object { $_.ToString('0.0', $inv).PadLeft(7) }))
+        foreach ($silenceDb in -50, -45, -40, -35, -30, -25) {
+            # Один проход на порог: более длинные паузы отбираются из найденных
+            $silenceSec = $lengths[0]
+            $found = @(Get-Silence $file.FullName $duration)
+            $row = "$silenceDb".PadLeft(24)
+            foreach ($silenceSec in $lengths) {
+                $long = @($found | Where-Object { $_.End - $_.Start -ge $silenceSec })
+                $row += "$((Get-Parts $long $duration).Count)".PadLeft(7)
+            }
+            Write-Host $row
+        }
+        exit 0
+    }
+
+    $silenceDb = Read-Number 'SILENCE_DB'
+    $silenceSec = Read-Number 'SILENCE_SEC'
     if (-not $env:SPLIT_LIST -or -not (Test-Path -LiteralPath $env:SPLIT_LIST)) {
         throw 'Нет скачанных файлов для разделения'
     }
